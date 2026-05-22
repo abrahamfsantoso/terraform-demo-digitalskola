@@ -4,6 +4,12 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "aws_profile" {
+  description = "AWS CLI profile name"
+  type        = string
+  default     = "terraform"
+}
+
 variable "project_name" {
   description = "Project name — also becomes the EKS cluster name"
   type        = string

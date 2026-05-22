@@ -12,11 +12,20 @@ terraform {
       source  = "hashicorp/helm"
       version = "~> 2.0"
     }
+    null = {
+      source  = "hashicorp/null"
+      version = "~> 3.0"
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
   }
 }
 
 provider "aws" {
-  region = var.aws_region
+  region  = var.aws_region
+  profile = var.aws_profile
 }
 
 provider "kubernetes" {
@@ -57,11 +66,6 @@ resource "aws_vpc" "main" {
 resource "aws_internet_gateway" "main" {
   vpc_id = aws_vpc.main.id
   tags   = { Name = "${var.project_name}-igw" }
-
-  depends_on = [
-    helm_release.argocd,
-    helm_release.metrics_server,
-  ]
 }
 
 # ── Public subnets (ALB + NAT Gateway) ───────────────────────────────────────
@@ -206,6 +210,11 @@ resource "aws_eks_cluster" "main" {
   depends_on = [aws_iam_role_policy_attachment.eks_cluster_policy]
 
   tags = { Name = "${var.project_name}-cluster" }
+
+  timeouts {
+    create = "45m"
+    delete = "45m"
+  }
 }
 
 resource "aws_eks_node_group" "main" {
@@ -227,7 +236,11 @@ resource "aws_eks_node_group" "main" {
     aws_iam_role_policy_attachment.eks_ecr_read,
   ]
 
-  tags = { Name = "${var.project_name}-nodes" }
+  tags = {
+    Name                                                    = "${var.project_name}-nodes"
+    "k8s.io/cluster-autoscaler/${var.project_name}"        = "owned"
+    "k8s.io/cluster-autoscaler/enabled"                    = "true"
+  }
 }
 
 # ── Metrics Server (required for HPA) ────────────────────────────────────────
@@ -243,72 +256,330 @@ resource "helm_release" "metrics_server" {
     value = "--kubelet-insecure-tls"
   }
 
-  depends_on = [aws_eks_node_group.main]
+  depends_on = [aws_eks_node_group.main, aws_internet_gateway.main]
 }
 
 # ── ArgoCD ────────────────────────────────────────────────────────────────────
 
-resource "kubernetes_namespace" "argocd" {
-  metadata {
-    name = "argocd"
-  }
-
-  depends_on = [aws_eks_node_group.main]
-}
-
 resource "helm_release" "argocd" {
-  name       = "argocd"
-  repository = "https://argoproj.github.io/argo-helm"
-  chart      = "argo-cd"
-  namespace  = kubernetes_namespace.argocd.metadata[0].name
-  version    = "7.8.23"
+  name             = "argocd"
+  repository       = "https://argoproj.github.io/argo-helm"
+  chart            = "argo-cd"
+  namespace        = "argocd"
+  version          = "7.8.23"
+  create_namespace = true
 
   set {
     name  = "server.service.type"
     value = "LoadBalancer"
   }
 
-  depends_on = [kubernetes_namespace.argocd]
+  depends_on = [aws_eks_node_group.main, aws_internet_gateway.main]
 }
 
 # ── Guestbook App ─────────────────────────────────────────────────────────────
 
-resource "kubernetes_namespace" "guestbook" {
-  metadata {
-    name = "guestbook"
+resource "null_resource" "argocd_app" {
+  triggers = {
+    region       = var.aws_region
+    cluster      = var.project_name
+    profile      = var.aws_profile
+    git_repo_url = var.git_repo_url
+    git_revision = var.git_revision
   }
 
+  provisioner "local-exec" {
+    on_failure = continue
+    command    = <<-EOT
+      unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+      aws eks update-kubeconfig --region ${var.aws_region} --name ${var.project_name} --profile ${var.aws_profile}
+      cat > /tmp/argocd-app.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: guestbook
+        namespace: argocd
+      spec:
+        project: default
+        source:
+          repoURL: ${var.git_repo_url}
+          targetRevision: ${var.git_revision}
+          path: guestbook
+        destination:
+          server: https://kubernetes.default.svc
+          namespace: guestbook
+        syncPolicy:
+          automated:
+            prune: true
+            selfHeal: true
+          syncOptions:
+          - CreateNamespace=true
+      EOF
+      kubectl apply -f /tmp/argocd-app.yaml
+    EOT
+  }
+
+  provisioner "local-exec" {
+    when    = destroy
+    command = "aws eks update-kubeconfig --region ${self.triggers.region} --name ${self.triggers.cluster} --profile ${self.triggers.profile} && kubectl delete application guestbook -n argocd --ignore-not-found || true"
+  }
+
+  depends_on = [helm_release.argocd]
+}
+
+# ── OIDC Provider (required for IRSA) ────────────────────────────────────────
+
+data "tls_certificate" "eks" {
+  url = aws_eks_cluster.main.identity[0].oidc[0].issuer
+}
+
+resource "aws_iam_openid_connect_provider" "eks" {
+  client_id_list  = ["sts.amazonaws.com"]
+  thumbprint_list = [data.tls_certificate.eks.certificates[0].sha1_fingerprint]
+  url             = aws_eks_cluster.main.identity[0].oidc[0].issuer
+}
+
+# ── Cluster Autoscaler ────────────────────────────────────────────────────────
+
+resource "aws_iam_policy" "cluster_autoscaler" {
+  name = "${var.project_name}-cluster-autoscaler"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "autoscaling:DescribeAutoScalingGroups",
+        "autoscaling:DescribeAutoScalingInstances",
+        "autoscaling:DescribeLaunchConfigurations",
+        "autoscaling:DescribeScalingActivities",
+        "autoscaling:DescribeTags",
+        "autoscaling:SetDesiredCapacity",
+        "autoscaling:TerminateInstanceInAutoScalingGroup",
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:DescribeInstanceTypes",
+      ]
+      Resource = "*"
+    }]
+  })
+}
+
+resource "aws_iam_role" "cluster_autoscaler" {
+  name = "${var.project_name}-cluster-autoscaler"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Federated = aws_iam_openid_connect_provider.eks.arn
+      }
+      Action = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = {
+          "${replace(aws_iam_openid_connect_provider.eks.url, "https://", "")}:sub" = "system:serviceaccount:kube-system:cluster-autoscaler-aws-cluster-autoscaler"
+          "${replace(aws_iam_openid_connect_provider.eks.url, "https://", "")}:aud" = "sts.amazonaws.com"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "cluster_autoscaler" {
+  policy_arn = aws_iam_policy.cluster_autoscaler.arn
+  role       = aws_iam_role.cluster_autoscaler.name
+}
+
+resource "helm_release" "cluster_autoscaler" {
+  name       = "cluster-autoscaler"
+  repository = "https://kubernetes.github.io/autoscaler"
+  chart      = "cluster-autoscaler"
+  namespace  = "kube-system"
+
+  set {
+    name  = "autoDiscovery.clusterName"
+    value = aws_eks_cluster.main.name
+  }
+
+  set {
+    name  = "awsRegion"
+    value = var.aws_region
+  }
+
+  set {
+    name  = "rbac.serviceAccount.name"
+    value = "cluster-autoscaler-aws-cluster-autoscaler"
+  }
+
+  set {
+    name  = "rbac.serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn"
+    value = aws_iam_role.cluster_autoscaler.arn
+  }
+
+  depends_on = [aws_eks_node_group.main, aws_iam_role_policy_attachment.cluster_autoscaler]
+}
+
+# ── HPA Demo ──────────────────────────────────────────────────────────────────
+
+resource "kubernetes_namespace" "hpa_demo" {
+  metadata {
+    name = "hpa-demo"
+  }
   depends_on = [aws_eks_node_group.main]
 }
 
-resource "kubernetes_manifest" "argocd_app" {
-  manifest = {
-    apiVersion = "argoproj.io/v1alpha1"
-    kind       = "Application"
-    metadata = {
-      name      = "guestbook"
-      namespace = "argocd"
+resource "kubernetes_deployment" "hpa_demo" {
+  metadata {
+    name      = "php-apache"
+    namespace = kubernetes_namespace.hpa_demo.metadata[0].name
+  }
+  spec {
+    selector {
+      match_labels = { app = "php-apache" }
     }
-    spec = {
-      project = "default"
-      source = {
-        repoURL        = var.git_repo_url
-        targetRevision = var.git_revision
-        path           = "guestbook"
+    template {
+      metadata {
+        labels = { app = "php-apache" }
       }
-      destination = {
-        server    = "https://kubernetes.default.svc"
-        namespace = "guestbook"
-      }
-      syncPolicy = {
-        automated = {
-          prune    = true
-          selfHeal = true
+      spec {
+        container {
+          name  = "php-apache"
+          image = "registry.k8s.io/hpa-example"
+          port {
+            container_port = 80
+          }
+          resources {
+            requests = { cpu = "200m" }
+            limits   = { cpu = "500m" }
+          }
         }
-        syncOptions = ["CreateNamespace=true"]
       }
     }
   }
+  depends_on = [kubernetes_namespace.hpa_demo]
+}
 
-  depends_on = [helm_release.argocd, kubernetes_namespace.guestbook]
+resource "kubernetes_service" "hpa_demo" {
+  metadata {
+    name      = "php-apache"
+    namespace = kubernetes_namespace.hpa_demo.metadata[0].name
+  }
+  spec {
+    selector = { app = "php-apache" }
+    port {
+      port        = 80
+      target_port = "80"
+    }
+    type = "ClusterIP"
+  }
+  depends_on = [kubernetes_namespace.hpa_demo]
+}
+
+resource "kubernetes_horizontal_pod_autoscaler_v2" "hpa_demo" {
+  metadata {
+    name      = "php-apache"
+    namespace = kubernetes_namespace.hpa_demo.metadata[0].name
+  }
+  spec {
+    scale_target_ref {
+      api_version = "apps/v1"
+      kind        = "Deployment"
+      name        = kubernetes_deployment.hpa_demo.metadata[0].name
+    }
+    min_replicas = 1
+    max_replicas = 5
+    metric {
+      type = "Resource"
+      resource {
+        name = "cpu"
+        target {
+          type                = "Utilization"
+          average_utilization = 50
+        }
+      }
+    }
+    behavior {
+      scale_down {
+        stabilization_window_seconds = 60
+        select_policy                = "Min"
+        policy {
+          type           = "Pods"
+          value          = 2
+          period_seconds = 30
+        }
+      }
+      scale_up {
+        stabilization_window_seconds = 0
+        select_policy                = "Max"
+        policy {
+          type           = "Pods"
+          value          = 4
+          period_seconds = 15
+        }
+      }
+    }
+  }
+  depends_on = [kubernetes_deployment.hpa_demo]
+}
+
+# ── Argo Rollouts ─────────────────────────────────────────────────────────────
+
+resource "helm_release" "argo_rollouts" {
+  name             = "argo-rollouts"
+  repository       = "https://argoproj.github.io/argo-helm"
+  chart            = "argo-rollouts"
+  namespace        = "argo-rollouts"
+  create_namespace = true
+
+  set {
+    name  = "dashboard.enabled"
+    value = "true"
+  }
+
+  depends_on = [aws_eks_node_group.main, aws_internet_gateway.main]
+}
+
+# ── Canary Demo ───────────────────────────────────────────────────────────────
+
+resource "kubernetes_namespace" "canary_demo" {
+  metadata {
+    name = "canary-demo"
+  }
+  depends_on = [aws_eks_node_group.main]
+}
+
+resource "kubernetes_service" "canary_demo" {
+  metadata {
+    name      = "canary-demo"
+    namespace = kubernetes_namespace.canary_demo.metadata[0].name
+  }
+  spec {
+    selector = { app = "canary-demo" }
+    port {
+      port        = 80
+      target_port = "8080"
+    }
+    type = "LoadBalancer"
+  }
+  depends_on = [kubernetes_namespace.canary_demo]
+}
+
+resource "null_resource" "canary_rollout" {
+  triggers = {
+    region  = var.aws_region
+    cluster = var.project_name
+    profile = var.aws_profile
+  }
+
+  provisioner "local-exec" {
+    on_failure = continue
+    command    = "unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN && aws eks update-kubeconfig --region ${var.aws_region} --name ${var.project_name} --profile ${var.aws_profile} && kubectl apply -f ${path.module}/canary-rollout.yaml"
+  }
+
+  provisioner "local-exec" {
+    when    = destroy
+    command = "aws eks update-kubeconfig --region ${self.triggers.region} --name ${self.triggers.cluster} --profile ${self.triggers.profile} && kubectl delete rollout canary-demo -n canary-demo --ignore-not-found || true"
+  }
+
+  depends_on = [helm_release.argo_rollouts, kubernetes_service.canary_demo]
 }

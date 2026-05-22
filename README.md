@@ -11,7 +11,7 @@ terraform/
 ├── 01-multicloud/     # Session 1: AWS + GCP VMs connected via site-to-site VPN
 │   ├── aws/
 │   └── gcp/
-└── 02-gitops/         # Session 2 & 3: EKS + ArgoCD + Guestbook app (HPA included)
+└── 02-gitops/         # Session 2, 3 & 4: EKS + ArgoCD + HPA + Canary
 ```
 
 ---
@@ -21,19 +21,20 @@ terraform/
 | Tool | Purpose |
 |------|---------|
 | Terraform >= 1.0 | Infrastructure provisioning |
-| AWS CLI | AWS credentials + SSM access |
-| gcloud CLI | GCP credentials |
-| kubectl | Kubernetes access (sessions 2-3) |
+| AWS CLI | AWS credentials + EKS access |
+| kubectl | Kubernetes access |
+| kubectl argo rollouts plugin | Canary demo (`kubectl argo rollouts`) |
 
 **AWS credentials:**
 ```bash
-aws configure
+aws configure --profile terraform
 ```
 
-**GCP credentials:**
+**Install kubectl argo rollouts plugin (once):**
 ```bash
-gcloud auth application-default login
-gcloud services enable compute.googleapis.com --project=terraform-demo-377910
+curl -LO https://github.com/argoproj/argo-rollouts/releases/latest/download/kubectl-argo-rollouts-linux-amd64
+chmod +x kubectl-argo-rollouts-linux-amd64
+sudo mv kubectl-argo-rollouts-linux-amd64 /usr/local/bin/kubectl-argo-rollouts
 ```
 
 ---
@@ -69,10 +70,8 @@ terraform apply -var="aws_tunnel_ip=$AWS_TUNNEL" -var="preshared_key=$AWS_PSK"
 ### Demo
 
 ```bash
-# SSH into AWS instance (3 options)
+# SSH into AWS instance
 ssh -i ~/.ssh/multicloud-demo ubuntu@$(terraform output -raw instance_public_ip)
-aws ssm start-session --target <instance-id> --region us-east-1
-# AWS Console → EC2 → Connect → EC2 Instance Connect
 
 # SSH into GCP instance
 gcloud compute ssh multicloud-demo-vm --zone=us-central1-a --project=terraform-demo-377910
@@ -91,76 +90,177 @@ cd terraform/01-multicloud/aws && terraform destroy
 
 ---
 
-## Session 2 — GitOps with ArgoCD
+## Sessions 2, 3 & 4 — GitOps + Autoscaling + Canary Deployment
 
-Provisions an EKS cluster with ArgoCD and deploys the guestbook app via GitOps.
-Metrics Server is also installed, so the same cluster is reused for session 3.
+One cluster, three demos. All provisioned together with a single `terraform apply`.
 
 > **Note:** EKS takes ~15 minutes to provision. Run this ahead of the session.
 
-### Deploy
+### Deploy (all sessions)
 
 ```bash
 cd terraform/02-gitops
-terraform init && terraform apply
+terraform init
+terraform apply
+```
+
+After apply completes, configure kubectl and apply the two remaining manifests:
+
+```bash
+# Configure kubectl
+aws eks update-kubeconfig --region us-east-1 --name gitops-demo --profile terraform
+
+# Unset any stale env credentials first
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+
+# Apply ArgoCD guestbook app
+cat > /tmp/argocd-app.yaml <<'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/abrahamfsantoso/argocd-example-apps
+    targetRevision: master
+    path: guestbook
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: guestbook
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+EOF
+AWS_PROFILE=terraform kubectl apply -f /tmp/argocd-app.yaml
+
+# Apply canary demo app
+AWS_PROFILE=terraform kubectl apply -f canary-rollout.yaml
 ```
 
 ### Connect
 
 ```bash
-# Configure kubectl
-aws eks update-kubeconfig --region us-east-1 --name gitops-demo
-
 # Get ArgoCD URL (wait ~2 min after apply for LoadBalancer)
-kubectl get svc argocd-server -n argocd -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+AWS_PROFILE=terraform kubectl get svc argocd-server -n argocd \
+  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
 
 # Get ArgoCD admin password
-kubectl get secret argocd-initial-admin-secret -n argocd \
+AWS_PROFILE=terraform kubectl get secret argocd-initial-admin-secret -n argocd \
   -o jsonpath='{.data.password}' | base64 -d
 ```
 
 Login with username `admin` and the password above.
 
+---
+
+## Session 2 — GitOps with ArgoCD
+
 ### Demo — GitOps & Self-healing
 
 ```bash
 # Watch pods live
-kubectl get pods -n guestbook -w
+AWS_PROFILE=terraform kubectl get pods -n guestbook -w
 
-# Self-healing demo: manually delete a pod, watch ArgoCD restore it
-kubectl delete pod <pod-name> -n guestbook
+# Self-healing: manually delete a pod, watch ArgoCD restore it
+AWS_PROFILE=terraform kubectl delete pod -n guestbook \
+  $(kubectl get pods -n guestbook -o name | head -1)
 
-# GitOps demo: push a change to guestbook/ in the repo
+# GitOps: push a change to guestbook/ in the repo
 # → ArgoCD auto-detects and syncs within ~3 minutes
 ```
 
-ArgoCD is configured with `selfHeal: true` — any manual change to the cluster
-is automatically reverted to match the git state.
+ArgoCD is configured with `selfHeal: true` — any manual change is automatically reverted to match git state.
 
 ---
 
-## Session 3 — Autoscaling (Kubernetes HPA)
+## Session 3 — Autoscaling (HPA + Cluster Autoscaler)
 
-No new infrastructure needed — reuses the EKS cluster from session 2.
+Two levels of autoscaling are deployed:
+- **HPA** — scales pods (1 → 5) when CPU > 50%
+- **Cluster Autoscaler** — scales nodes when pods can't be scheduled
 
-### Demo — HPA Scaling
+### Demo — HPA
 
 ```bash
-# Get app URL
-kubectl get svc guestbook-ui -n guestbook \
-  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+# Terminal 1: watch HPA
+AWS_PROFILE=terraform kubectl get hpa php-apache -n hpa-demo -w
 
-# Watch HPA and pods in separate terminals
-kubectl get hpa -n guestbook -w
-kubectl get pods -n guestbook -w
+# Terminal 2: watch pods scale
+AWS_PROFILE=terraform kubectl get pods -n hpa-demo -w
 
-# Trigger load to cause scale-up (replace APP_URL)
-while true; do curl -s http://<APP_URL>; done
+# Terminal 3: generate load
+AWS_PROFILE=terraform kubectl run load-generator \
+  --image=busybox:1.28 --restart=Never -it --rm -- \
+  /bin/sh -c 'while true; do wget -q -O- http://php-apache.hpa-demo.svc.cluster.local; done'
 ```
 
-HPA scales 1 → 5 pods at 50% CPU utilization. Stop the load and watch it scale back down.
+Watch HPA scale pods from 1 → up to 5. Stop the load generator (`Ctrl+C`) and watch it scale back down after ~5 minutes.
 
-### Destroy (both sessions 2 & 3)
+### Demo — Cluster Autoscaler
+
+```bash
+# Watch nodes
+AWS_PROFILE=terraform kubectl get nodes -w
+
+# Watch CA logs
+AWS_PROFILE=terraform kubectl logs -n kube-system \
+  -l app.kubernetes.io/name=aws-cluster-autoscaler -f
+```
+
+When HPA tries to schedule more pods than the node can fit, CA automatically provisions a new EC2 node. When load drops, CA terminates the extra node after ~10 minutes.
+
+---
+
+## Session 4 — Canary Deployment (Argo Rollouts)
+
+The canary-demo app starts on the `blue` image (stable). The demo walks through a controlled traffic shift to the `green` image.
+
+### Demo — Canary Release
+
+```bash
+# Terminal 1: watch rollout status live
+AWS_PROFILE=terraform kubectl argo rollouts get rollout canary-demo \
+  -n canary-demo --watch
+
+# Terminal 2: trigger the canary release (switch to green image)
+AWS_PROFILE=terraform kubectl argo rollouts set image canary-demo \
+  rollouts-demo=argoproj/rollouts-demo:green -n canary-demo
+```
+
+Traffic shifts automatically through these steps:
+
+| Step | Traffic to green | Action |
+|------|-----------------|--------|
+| 1 | 20% | Pauses — **manual promote required** |
+| 2 | 40% | Auto-advances after 30s |
+| 3 | 60% | Auto-advances after 30s |
+| 4 | 80% | Auto-advances after 30s |
+| 5 | 100% | Rollout complete |
+
+```bash
+# Promote canary past the manual pause (step 1 → step 2)
+AWS_PROFILE=terraform kubectl argo rollouts promote canary-demo -n canary-demo
+
+# Abort canary and roll back to blue at any point
+AWS_PROFILE=terraform kubectl argo rollouts abort canary-demo -n canary-demo
+```
+
+### Argo Rollouts Dashboard (optional)
+
+```bash
+AWS_PROFILE=terraform kubectl port-forward svc/argo-rollouts-dashboard \
+  3100:3100 -n argo-rollouts
+# Open http://localhost:3100
+```
+
+---
+
+## Destroy (Sessions 2, 3 & 4)
 
 ```bash
 cd terraform/02-gitops && terraform destroy
@@ -171,8 +271,8 @@ cd terraform/02-gitops && terraform destroy
 ## Cost Estimate (while running)
 
 | Session | Main cost drivers | Approx/hr |
-|---------|------------------|-----------|
+|---------|-----------------|-----------|
 | 01-multicloud | 2x t3.micro + e2-micro + VPN tunnel | ~$0.15 |
-| 02 & 03 | EKS cluster + 2x t3.medium nodes | ~$0.20 |
+| 02 / 03 / 04 | EKS cluster + 1–2x t3.medium nodes | ~$0.15–0.25 |
 
 Destroy resources after each session to avoid ongoing charges.
